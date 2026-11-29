@@ -1,188 +1,34 @@
-const express = require("express");
-const http = require("http");
-const { Server } = require("socket.io");
-const QRCode = require("qrcode");
-const crypto = require("crypto");
-
-const app = express();
-app.set("trust proxy", 1);
-const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: true } });
-app.use(express.json({limit:"256kb"}));
-app.use(express.static("public"));
-
-const PORT = process.env.PORT || 3000;
-const GIFT_WEBHOOK_TOKEN = process.env.GIFT_WEBHOOK_TOKEN || "";
-const rooms = new Map();
-const COLORS = ["red","yellow","green","blue"];
-const VALUES = ["0","1","2","3","4","5","6","7","8","9","skip","reverse","draw2","wild","wild4"];
-
-function makeDeck() {
-  const deck = [];
-  for (const color of COLORS) {
-    deck.push({id:crypto.randomUUID(),color,value:"0"});
-    for (let n=1;n<=9;n++) for(let i=0;i<2;i++) deck.push({id:crypto.randomUUID(),color,value:String(n)});
-    for (const value of ["skip","reverse","draw2"]) for(let i=0;i<2;i++) deck.push({id:crypto.randomUUID(),color,value});
-  }
-  for(let i=0;i<4;i++) deck.push({id:crypto.randomUUID(),color:null,value:"wild"});
-  for(let i=0;i<4;i++) deck.push({id:crypto.randomUUID(),color:null,value:"wild4"});
-  return shuffle(deck);
-}
-function shuffle(a){ for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];} return a; }
-function roomCode(){ return Math.random().toString(36).slice(2,7).toUpperCase(); }
-function top(room){ return room.discard[room.discard.length-1]; }
-function publicRoom(room, viewerId) {
-  return {
-    code:room.code, hostId:room.hostId, status:room.status, direction:room.direction,
-    currentColor:room.currentColor, currentPlayerId:room.players[room.turn]?.id || null,
-    players:room.players.map((p,i)=>({id:p.id,name:p.name,avatar:p.avatar,cardCount:p.hand.length,score:p.score||0,connected:p.connected!==false,host:p.id===room.hostId,turn:i===room.turn,saidUno:p.saidUno})),
-    discard:top(room), myHand:room.players.find(p=>p.id===viewerId)?.hand || [],
-    queue:room.queue, winner:room.winner, message:room.message, chat:room.chat||[]
-  };
-}
-function emitRoom(room){
-  for(const p of room.players) io.to(p.socketId).emit("room:update",publicRoom(room,p.id));
-  io.to(room.code).emit("room:public",publicRoom(room,null));
-}
-function findPlayer(room,id){return room.players.find(p=>p.id===id);}
-function drawCards(room, player, count=1){
-  for(let i=0;i<count;i++){
-    if(!room.deck.length){
-      if(room.discard.length<=1) break;
-      const keep=room.discard.pop(); room.deck=shuffle(room.discard); room.discard=[keep];
-    }
-    const card=room.deck.pop(); if(card) player.hand.push(card);
-  }
-}
-function nextIndex(room, steps=1){ return (room.turn + room.direction*steps + room.players.length*10)%room.players.length; }
-function canPlay(card, room){
-  const t=top(room);
-  return card.value==="wild" || card.value==="wild4" || card.color===room.currentColor || card.value===t.value;
-}
-function startGame(room){
-  if(room.players.length!==6) throw new Error("Phòng cần đủ 6 người mới bắt đầu.");
-  room.deck=makeDeck(); room.discard=[]; room.direction=1; room.turn=0; room.winner=null;
-  for(const p of room.players){p.hand=[];p.saidUno=false;drawCards(room,p,7);}
-  let first=room.deck.pop();
-  while(first && ["wild","wild4"].includes(first.value)){room.deck.unshift(first);shuffle(room.deck);first=room.deck.pop();}
-  room.discard.push(first); room.currentColor=first.color; room.status="playing";
-  room.message="Ván mới bắt đầu!"; 
-  if(first.value==="skip") room.turn=1;
-  if(first.value==="reverse") room.direction=-1;
-  if(first.value==="draw2"){drawCards(room,room.players[0],2);room.turn=1;}
-}
-function finishIfNeeded(room, player){
-  if(player.hand.length===0){room.status="finished";room.winner={id:player.id,name:player.name};player.score=(player.score||0)+1;room.message=`${player.name} đã chiến thắng!`;}
-}
-function playCard(room, player, cardId, chosenColor){
-  if(room.status!=="playing") throw new Error("Ván chưa bắt đầu.");
-  if(room.players[room.turn]?.id!==player.id) throw new Error("Chưa đến lượt của bạn.");
-  const idx=player.hand.findIndex(c=>c.id===cardId); if(idx<0) throw new Error("Không tìm thấy lá bài.");
-  const card=player.hand[idx]; if(!canPlay(card,room)) throw new Error("Lá bài không hợp lệ.");
-  if(card.value==="wild4" && player.hand.some(c=>c.id!==card.id && c.color===room.currentColor)) throw new Error("Bạn chỉ được đánh +4 khi không có lá cùng màu.");
-  if(["wild","wild4"].includes(card.value) && !COLORS.includes(chosenColor)) throw new Error("Hãy chọn màu.");
-  player.hand.splice(idx,1); room.discard.push(card);
-  room.currentColor=card.color || chosenColor;
-  player.saidUno=false;
-  if(card.value==="skip") room.turn=nextIndex(room,2);
-  else if(card.value==="reverse"){
-    room.direction*=-1;
-    room.turn=nextIndex(room,1);
-  } else if(card.value==="draw2"){
-    const target=room.players[nextIndex(room,1)]; drawCards(room,target,2); room.turn=nextIndex(room,2);
-  } else if(card.value==="wild4"){
-    const target=room.players[nextIndex(room,1)]; drawCards(room,target,4); room.turn=nextIndex(room,2);
-  } else room.turn=nextIndex(room,1);
-  finishIfNeeded(room,player);
-  room.message=`${player.name} đã đánh ${card.value==="wild"?"Đổi màu":card.value==="wild4"?"Đổi màu +4":card.value}.`;
-}
-io.on("connection", socket=>{
-  socket.on("room:create", ({name,avatar}, cb)=>{
-    try{
-      let code=roomCode(); while(rooms.has(code)) code=roomCode();
-      const player={id:crypto.randomUUID(),socketId:socket.id,name:String(name||"Chủ LIVE").slice(0,20),avatar:String(avatar||"🐭"),hand:[],saidUno:false,score:0,connected:true};
-      const room={code,hostId:player.id,players:[player],status:"waiting",deck:[],discard:[],turn:0,direction:1,currentColor:null,winner:null,queue:[],chat:[],message:"Đang chờ người chơi tham gia."};
-      rooms.set(code,room); socket.join(code); socket.data.room=code; socket.data.playerId=player.id;
-      cb({ok:true,playerId:player.id,code}); emitRoom(room);
-    }catch(e){cb({ok:false,error:e.message});}
-  });
-  socket.on("room:join",({code,name,avatar},cb)=>{
-    try{
-      const room=rooms.get(String(code||"").toUpperCase()); if(!room) throw new Error("Không tìm thấy phòng.");
-      if(room.status!=="waiting") throw new Error("Ván đã bắt đầu, không thể vào thêm.");
-      if(room.players.length>=6) throw new Error("Phòng đã đủ 6 người.");
-      const player={id:crypto.randomUUID(),socketId:socket.id,name:String(name||"Người chơi").slice(0,20),avatar:String(avatar||["🐉","🐱","🐰","🐼","🦊"][room.players.length-1]||"🎋"),hand:[],saidUno:false,score:0,connected:true};
-      room.players.push(player); socket.join(room.code); socket.data.room=room.code; socket.data.playerId=player.id;
-      cb({ok:true,playerId:player.id,code:room.code}); room.message=`${player.name} đã vào phòng.`; emitRoom(room);
-    }catch(e){cb({ok:false,error:e.message});}
-  });
-  socket.on("room:start",cb=>{
-    try{const room=rooms.get(socket.data.room);if(!room)throw new Error("Bạn chưa ở trong phòng.");if(room.hostId!==socket.data.playerId)throw new Error("Chỉ chủ phòng mới được bắt đầu.");startGame(room);cb?.({ok:true});emitRoom(room);}
-    catch(e){cb?.({ok:false,error:e.message});}
-  });
-  socket.on("card:play",({cardId,color},cb)=>{
-    try{const room=rooms.get(socket.data.room);const p=findPlayer(room,socket.data.playerId);if(!room||!p)throw new Error("Không tìm thấy phòng.");playCard(room,p,cardId,color);cb?.({ok:true});emitRoom(room);}
-    catch(e){cb?.({ok:false,error:e.message});}
-  });
-  socket.on("card:draw",cb=>{
-    try{const room=rooms.get(socket.data.room);const p=findPlayer(room,socket.data.playerId);if(!room||!p)throw new Error("Không tìm thấy phòng.");if(room.status!=="playing"||room.players[room.turn]?.id!==p.id)throw new Error("Chưa đến lượt bạn.");drawCards(room,p,1);room.turn=nextIndex(room,1);room.message=`${p.name} đã rút 1 lá.`;cb?.({ok:true});emitRoom(room);}
-    catch(e){cb?.({ok:false,error:e.message});}
-  });
-  socket.on("player:uno",cb=>{
-    const room=rooms.get(socket.data.room);const p=findPlayer(room,socket.data.playerId);
-    if(!room||!p)return cb?.({ok:false,error:"Không tìm thấy phòng."});
-    if(p.hand.length!==1)return cb?.({ok:false,error:"Bạn chỉ bấm UNO khi còn đúng 1 lá."});
-    p.saidUno=true;room.message=`${p.name} đã hô UNO!`;cb?.({ok:true});emitRoom(room);
-  });
-  socket.on("player:catch",({playerId},cb)=>{
-    try{const room=rooms.get(socket.data.room);const catcher=findPlayer(room,socket.data.playerId);const target=findPlayer(room,playerId);if(!room||!catcher||!target)throw new Error("Không tìm thấy người chơi.");if(target.hand.length!==1||target.saidUno)throw new Error("Không thể bắt lỗi UNO.");drawCards(room,target,2);target.saidUno=true;room.message=`${catcher.name} bắt lỗi UNO của ${target.name}!`;cb?.({ok:true});emitRoom(room);}
-    catch(e){cb?.({ok:false,error:e.message});}
-  });
-  socket.on("queue:add",({name},cb)=>{
-    const room=rooms.get(socket.data.room);if(!room||room.hostId!==socket.data.playerId)return cb?.({ok:false,error:"Chỉ chủ phòng được thao tác."});
-    room.queue.push({id:crypto.randomUUID(),name:String(name||"Khách LIVE").slice(0,30)});cb?.({ok:true});emitRoom(room);
-  });
-  socket.on("queue:admit",({queueId},cb)=>{
-    const room=rooms.get(socket.data.room);if(!room||room.hostId!==socket.data.playerId)return cb?.({ok:false,error:"Chỉ chủ phòng được thao tác."});
-    const i=room.queue.findIndex(q=>q.id===queueId);if(i<0)return cb?.({ok:false,error:"Không tìm thấy khách."});
-    if(room.players.length>=6)return cb?.({ok:false,error:"Phòng đã đủ 6 người."});
-    room.message=`Mời ${room.queue[i].name} quét QR để vào phòng.`;room.queue.splice(i,1);cb?.({ok:true});emitRoom(room);
-  });
-  socket.on("chat:send",({text},cb)=>{
-    const room=rooms.get(socket.data.room);const p=findPlayer(room,socket.data.playerId);
-    if(!room||!p)return cb?.({ok:false,error:"Không tìm thấy phòng."});
-    const msg=String(text||"").slice(0,80);if(!msg)return cb?.({ok:false,error:"Tin nhắn trống."});
-    room.chat=room.chat||[];room.chat.push({id:crypto.randomUUID(),playerId:p.id,name:p.name,text:msg,at:Date.now()});room.chat=room.chat.slice(-30);
-    cb?.({ok:true});emitRoom(room);
-  });
-  socket.on("game:fireworks",cb=>{
-    const room=rooms.get(socket.data.room);if(!room||!findPlayer(room,socket.data.playerId))return cb?.({ok:false,error:"Bạn chưa ở trong phòng."});
-    io.to(room.code).emit("game:fireworks",{by:findPlayer(room,socket.data.playerId).name});cb?.({ok:true});
-  });
-  socket.on("score:reset",cb=>{
-    const room=rooms.get(socket.data.room);if(!room||room.hostId!==socket.data.playerId)return cb?.({ok:false,error:"Chỉ chủ phòng được đặt lại điểm."});
-    room.players.forEach(p=>p.score=0);room.message="Chủ phòng đã đặt lại điểm.";cb?.({ok:true});emitRoom(room);
-  });
-  socket.on("disconnect",()=>{
-    const room=rooms.get(socket.data.room);if(!room)return;
-    const p=findPlayer(room,socket.data.playerId);if(p)p.connected=false;
-    room.message=p?`${p.name} đã mất kết nối.`:"Người chơi đã rời phòng.";emitRoom(room);
-  });
+const express=require('express'),http=require('http'),{Server}=require('socket.io'),QRCode=require('qrcode'),crypto=require('crypto'),path=require('path');
+const {Pool}=require('pg');const app=express();app.use(express.json());app.use(express.static(path.join(__dirname,'public')));const server=http.createServer(app),io=new Server(server);const PORT=process.env.PORT||8080,MAX=6,COLORS=['red','yellow','green','blue'],rooms=new Map(),id=()=>crypto.randomUUID();
+const pool=process.env.DATABASE_URL?new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DATABASE_URL.includes('localhost')?false:{rejectUnauthorized:false}}):null;
+async function init(){if(pool)await pool.query(`CREATE TABLE IF NOT EXISTS player_stats(player_key TEXT PRIMARY KEY,display_name TEXT NOT NULL,wins INTEGER NOT NULL DEFAULT 0,updated_at TIMESTAMPTZ DEFAULT NOW())`)}
+async function wins(k){if(!pool)return 0;const q=await pool.query('SELECT wins FROM player_stats WHERE player_key=$1',[k]);return q.rows[0]?.wins||0}
+async function addWin(p){if(pool)await pool.query(`INSERT INTO player_stats(player_key,display_name,wins) VALUES($1,$2,1) ON CONFLICT(player_key) DO UPDATE SET display_name=EXCLUDED.display_name,wins=player_stats.wins+1,updated_at=NOW()`,[p.statsKey,p.name])}
+async function board(){if(!pool)return [];const q=await pool.query('SELECT display_name AS name,wins FROM player_stats ORDER BY wins DESC,updated_at LIMIT 20');return q.rows}
+function cleanName(value){return String(value??'').normalize('NFC').replace(/[\u0000-\u001F\u007F]/g,'').replace(/\s+/gu,' ').trim().slice(0,22)}function validName(value){return /^[\p{L}\p{N} _.-]{2,22}$/u.test(value)}const AVATARS=['long','mai','huy','lan','nam','an'];
+function shuffle(a){a=[...a];for(let i=a.length-1;i>0;i--){let j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
+function makeDeck(){let d=[];for(const color of COLORS){d.push({id:id(),color,value:'0'});for(let n=1;n<=9;n++)for(let k=0;k<2;k++)d.push({id:id(),color,value:String(n)});for(const value of ['skip','reverse','draw2'])for(let k=0;k<2;k++)d.push({id:id(),color,value})}for(let k=0;k<4;k++)d.push({id:id(),color:'wild',value:'wild'},{id:id(),color:'wild',value:'draw4'});return shuffle(d)}
+const get=(r,pid)=>r.players.find(p=>p.id===pid),idx=r=>r.players.findIndex(p=>p.id===r.currentPlayerId),next=(r,i,s=1)=>(i+r.direction*s+r.players.length*2)%r.players.length;
+function draw(r,p,n=1){for(let k=0;k<n;k++){if(!r.deck.length){if(r.discard.length<=1)break;const top=r.discard.pop();r.deck=shuffle(r.discard.splice(0));r.discard=[top]}const c=r.deck.pop();if(c)p.hand.push(c)}}
+function advance(r,s=1){const i=idx(r);if(i>=0&&r.players.length){r.currentPlayerId=r.players[next(r,i,s)].id;r.turnNumber++}}
+function state(r){return {code:r.code,status:r.status,players:r.players.map(p=>({id:p.id,name:p.name,avatar:p.avatar,avatarKey:p.avatarKey,gender:p.gender,host:p.host,connected:p.connected,count:p.hand.length,saidUno:p.saidUno,wins:p.wins})),currentPlayerId:r.currentPlayerId,direction:r.direction,top:r.discard.at(-1)||null,activeColor:r.activeColor,deckCount:r.deck.length,winner:r.winner,notice:r.notice,turnNumber:r.turnNumber,chat:r.chat.slice(-30)}}
+const broadcast=r=>io.to(r.code).emit('room:state',state(r));const sendHand=p=>{if(p?.socketId)io.to(p.socketId).emit('hand:state',p.hand)};const fail=(s,m)=>s.emit('game:error',m);
+function start(r){if(!['lobby','finished'].includes(r.status))throw Error('Ván đang diễn ra.');if(r.players.length<2)throw Error('Cần ít nhất 2 người để bắt đầu.');r.deck=makeDeck();r.discard=[];r.direction=1;r.winner=null;r.status='playing';r.turnNumber=1;for(const p of r.players){p.hand=[];p.saidUno=false;p.drawnId=null}for(let i=0;i<7;i++)for(const p of r.players)draw(r,p);let first=r.deck.pop();while(first?.color==='wild'){r.deck.unshift(first);first=r.deck.pop()}r.discard.push(first);r.activeColor=first.color;r.currentPlayerId=r.players[0].id;r.notice='Ván mới bắt đầu! Chúc mọi người năm mới may mắn!';if(first.value==='skip')advance(r,2);else if(first.value==='reverse')r.direction=-1;else if(first.value==='draw2'){draw(r,r.players[1],2);r.currentPlayerId=r.players[1].id;advance(r,1)}}
+function createRoom(name,statsKey){let code;do{code=crypto.randomBytes(3).toString('hex').toUpperCase()}while(rooms.has(code));const hostId=id(),host={id:hostId,statsKey:statsKey||hostId,name,avatar:'👑',avatarKey:'minh',host:true,hand:[],connected:false,saidUno:false,unoCatchableUntil:0,socketId:null,drawnId:null,wins:0};const r={code,hostId,players:[host],status:'lobby',deck:[],discard:[],direction:1,currentPlayerId:null,activeColor:null,winner:null,notice:'Mời bạn bè tham gia bàn UNO!',turnNumber:0,chat:[]};rooms.set(code,r);return r}
+app.get('/api/health',(_q,s)=>s.json({ok:true,rooms:rooms.size,database:!!pool}));app.get('/api/leaderboard',async(_q,s)=>{try{s.json(await board())}catch(e){s.status(500).json({error:'Không tải được bảng xếp hạng'})}});
+app.post('/api/room/create',async(q,s)=>{try{const hostName=cleanName(q.body?.name||'Chủ phòng');if(!validName(hostName))return s.status(400).json({error:'Tên chủ phòng cần 2–22 ký tự, gồm chữ, số, dấu cách, _ . hoặc -.'});const r=createRoom(hostName,String(q.body?.playerKey||'').slice(0,100));r.players[0].wins=await wins(r.players[0].statsKey);s.json({code:r.code,hostId:r.hostId})}catch(e){console.error(e);s.status(500).json({error:'Không tạo được phòng'})}});
+app.get('/api/room/:code/qr',async(q,s)=>{const r=rooms.get(String(q.params.code).toUpperCase());if(!r)return s.status(404).json({error:'Không tìm thấy phòng'});const base=process.env.PUBLIC_BASE_URL||`${q.protocol}://${q.get('host')}`,url=`${base}/?room=${r.code}`;try{s.json({url,qr:await QRCode.toDataURL(url,{width:420,margin:1})})}catch(e){s.status(500).json({error:'Không tạo được QR'})}});
+io.on('connection',socket=>{
+ socket.on('room:join',async d=>{try{const r=rooms.get(String(d.code||'').trim().toUpperCase());if(!r)return fail(socket,'Không tìm thấy phòng.');let p;if(d.hostId&&d.hostId===r.hostId)p=get(r,r.hostId);else{const clean=cleanName(d.name||'');if(!validName(clean))return fail(socket,'Tên cần 2–22 ký tự, không để trống hoặc chứa ký tự đặc biệt.');if(!['male','female'].includes(d.gender))return fail(socket,'Hãy chọn chibi nam hoặc nữ.');if(!AVATARS.includes(d.avatarKey))return fail(socket,'Hãy chọn một mẫu chibi hợp lệ.');const duplicate=r.players.find(x=>!x.host&&x.name.toLocaleLowerCase('vi')===clean.toLocaleLowerCase('vi')&&x.statsKey!==String(d.playerKey||''));if(duplicate)return fail(socket,'Tên này đã có người trong phòng, anh/chị chọn tên khác nhé.');const key=String(d.playerKey||id()).slice(0,100);p=r.players.find(x=>!x.host&&x.statsKey===key);if(!p){if(r.status!=='lobby')return fail(socket,'Ván đã bắt đầu, không thể tham gia phòng mới.');if(r.players.length>=MAX)return fail(socket,'Phòng đã đủ 6 người.');p={id:id(),statsKey:key,name:clean,avatar:'🌸',avatarKey:d.avatarKey,gender:d.gender,host:false,hand:[],connected:false,saidUno:false,unoCatchableUntil:0,socketId:null,drawnId:null,wins:await wins(key)};r.players.push(p)}else if(r.status==='lobby'){p.name=clean;p.gender=d.gender;p.avatarKey=d.avatarKey}}if(!p)return fail(socket,'Không xác định được người chơi.');p.connected=true;p.socketId=socket.id;socket.data.roomCode=r.code;socket.data.playerId=p.id;socket.join(r.code);socket.emit('room:joined',{code:r.code,playerId:p.id,host:p.host,playerKey:p.statsKey});if(r.status==='playing')sendHand(p);broadcast(r)}catch(e){console.error(e);fail(socket,'Không thể vào phòng.')}});
+ socket.on('game:start',()=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId);if(!r||!p?.host)return fail(socket,'Chỉ chủ phòng mới được bắt đầu.');try{start(r);r.players.forEach(sendHand);broadcast(r);socket.emit('game:started',{status:r.status,code:r.code})}catch(e){fail(socket,e.message)}});
+ socket.on('card:play',async d=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId);if(!r||!p)return;if(r.status!=='playing'||r.currentPlayerId!==p.id)return fail(socket,'Chưa đến lượt bạn.');const i=p.hand.findIndex(c=>c.id===d.cardId);if(i<0)return fail(socket,'Không tìm thấy lá bài.');const c=p.hand[i],top=r.discard.at(-1);if(!(c.color==='wild'||c.color===r.activeColor||c.value===top.value))return fail(socket,'Lá bài không hợp lệ.');if(p.drawnId&&c.id!==p.drawnId)return fail(socket,'Sau khi rút, anh chỉ có thể đánh chính lá vừa rút.');if(c.value==='draw4'&&p.hand.some(x=>x.color===r.activeColor))return fail(socket,'Không được đánh +4 khi còn lá cùng màu.');if(c.color==='wild'&&!COLORS.includes(String(d.color||'')))return fail(socket,'Hãy chọn một trong 4 màu cho lá Wild.');p.hand.splice(i,1);p.drawnId=null;p.saidUno=false;p.unoCatchableUntil=p.hand.length===1?r.turnNumber+1:0;r.discard.push(c);r.activeColor=c.color==='wild'?d.color:c.color;if(!p.hand.length){r.status='finished';r.winner=p.id;r.notice=`🏆 ${p.name} chiến thắng!`;p.wins++;try{await addWin(p)}catch(e){console.error(e)}r.players.forEach(sendHand);broadcast(r);io.to(r.code).emit('game:finished',{winner:p.name,winnerId:p.id,leaderboard:await board()});return}let steps=1;if(c.value==='skip')steps=2;if(c.value==='reverse'){r.direction*=-1;if(r.players.length===2)steps=2}if(['draw2','draw4'].includes(c.value)){const t=r.players[next(r,idx(r))],n=c.value==='draw2'?2:4;draw(r,t,n);sendHand(t);steps=2;r.notice=`${t.name} rút ${n} lá và mất lượt.`}else r.notice=`${p.name} đã đánh ${c.value}.`;advance(r,steps);r.players.forEach(sendHand);broadcast(r)});
+ socket.on('card:draw',()=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId);if(!r||!p)return;if(r.status!=='playing'||r.currentPlayerId!==p.id)return fail(socket,'Chưa đến lượt bạn.');if(p.drawnId)return fail(socket,'Bạn đã rút bài trong lượt này.');draw(r,p);p.drawnId=p.hand.at(-1)?.id||null;sendHand(p);r.notice=`${p.name} đã rút một lá.`;broadcast(r)});
+ socket.on('turn:pass',()=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId);if(!r||!p)return;if(r.status!=='playing'||r.currentPlayerId!==p.id||!p.drawnId)return fail(socket,'Bạn cần rút bài trước khi bỏ lượt.');p.drawnId=null;advance(r);r.notice=`${p.name} kết thúc lượt.`;broadcast(r)});
+ socket.on('uno:call',()=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId);if(!r||!p||p.hand.length!==1)return fail(socket,'Chỉ hô UNO khi còn đúng 1 lá.');p.saidUno=true;p.unoCatchableUntil=0;r.notice=`${p.name} hô UNO!`;broadcast(r)});
+ socket.on('uno:catch',d=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId),t=r&&get(r,d.targetId);if(!r||!p||!t||t.hand.length!==1||t.saidUno||r.currentPlayerId===t.id||!t.unoCatchableUntil||r.turnNumber>t.unoCatchableUntil)return fail(socket,'Không thể bắt UNO người chơi này.');draw(r,t,2);t.saidUno=true;t.unoCatchableUntil=0;sendHand(t);r.notice=`${t.name} bị phạt rút 2 lá!`;broadcast(r)});
+ socket.on('reaction:send',d=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId);if(!r||!p||!['😂','👍','❤️','😱','👏','😭','🔥','🎉'].includes(d.emoji))return;io.to(r.code).emit('reaction:show',{playerId:p.id,emoji:d.emoji})});
+ socket.on('player:poke',d=>{const r=rooms.get(socket.data.roomCode),from=r&&get(r,socket.data.playerId),target=r&&get(r,String(d?.targetId||''));if(!r||!from||!target||from.id===target.id)return;const now=Date.now();if(now-(socket.data.lastPokeAt||0)<2000)return fail(socket,'Chờ một chút rồi hãy chọc tiếp nhé!');socket.data.lastPokeAt=now;const pokes=['👉','🤣','😜','🤡','👋','💥'];const emoji=pokes[Math.floor(Math.random()*pokes.length)];io.to(r.code).emit('player:poked',{fromId:from.id,fromName:from.name,targetId:target.id,emoji});});
+ socket.on('chat:send',d=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId),message=String(d.message||'').trim().slice(0,100);if(!r||!p||!message)return;const item={id:id(),playerId:p.id,name:p.name,message,at:Date.now()};r.chat.push(item);if(r.chat.length>100)r.chat.shift();io.to(r.code).emit('chat:message',item)});
+ socket.on('disconnect',()=>{const r=rooms.get(socket.data.roomCode),p=r&&get(r,socket.data.playerId);if(p&&p.socketId===socket.id){p.connected=false;p.socketId=null;broadcast(r)}})
 });
-app.get("/api/qr",async(req,res)=>{
-  const code=String(req.query.code||"").toUpperCase();if(!rooms.has(code))return res.status(404).json({error:"Room not found"});
-  const url=`${req.protocol}://${req.get("host")}/?room=${code}`;
-  try{res.json({dataUrl:await QRCode.toDataURL(url,{width:420,margin:2})});}catch(e){res.status(500).json({error:"QR error"});}
-});
-app.post("/webhook/tiktok-gift",(req,res)=>{
-  if(!GIFT_WEBHOOK_TOKEN || req.get("x-gift-token")!==GIFT_WEBHOOK_TOKEN)return res.status(401).json({error:"Unauthorized"});
-  const {roomCode:code,username,giftName}=req.body||{};const room=rooms.get(String(code||"").toUpperCase());
-  if(!room)return res.status(404).json({error:"Room not found"});
-  // Every gift qualifies; no gift-name or coin threshold filtering.
-  const name=String(username||"Khách TikTok").replace(/^@/,"").slice(0,30);
-  room.queue.push({id:crypto.randomUUID(),name,giftName:String(giftName||"Quà LIVE").slice(0,40)});
-  room.message=`${name} vừa gửi quà LIVE và được thêm vào hàng chờ!`;emitRoom(room);
-  res.json({ok:true,eligible:true,queued:true});
-});
-app.get("/health",(req,res)=>res.json({ok:true,rooms:rooms.size}));
-server.listen(PORT,()=>console.log(`UNO Tet running on ${PORT}`));
+app.get('*',(_q,s)=>s.sendFile(path.join(__dirname,'public','index.html')));init().then(()=>server.listen(PORT,'0.0.0.0',()=>console.log(`UNO Tet 2027 listening on ${PORT}`))).catch(e=>{console.error(e);process.exit(1)});
